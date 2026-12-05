@@ -127,10 +127,11 @@ pub(crate) fn open(path: &Path, usage: FileUse) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let mode = if usage == FileUse::Log { 0o666 } else { 0o600 };
-        opts.mode(mode);
         if is_root() {
-            return open_as_root(path, usage, mode);
+            return open_as_root(path, usage);
+        }
+        if usage != FileUse::Log {
+            opts.mode(0o600);
         }
     }
     opts.create(true)
@@ -139,7 +140,7 @@ pub(crate) fn open(path: &Path, usage: FileUse) -> io::Result<File> {
 }
 
 #[cfg(unix)]
-fn open_as_root(path: &Path, usage: FileUse, mode: u32) -> io::Result<File> {
+fn open_as_root(path: &Path, usage: FileUse) -> io::Result<File> {
     use rustix::fs::{CWD, Mode, OFlags, openat};
     use rustix::io::Errno;
     use std::borrow::Cow;
@@ -172,7 +173,11 @@ fn open_as_root(path: &Path, usage: FileUse, mode: u32) -> io::Result<File> {
             &dir,
             name,
             flags | OFlags::CREATE | OFlags::EXCL,
-            Mode::from_bits_truncate(mode as _),
+            if usage == FileUse::Log {
+                Mode::from_bits_truncate(0o666)
+            } else {
+                Mode::RUSR | Mode::WUSR
+            },
         ) {
             Ok(fd) => {
                 let file = File::from(fd);

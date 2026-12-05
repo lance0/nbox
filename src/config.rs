@@ -2123,7 +2123,7 @@ search = "graphql"
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.toml");
         fs::write(&path, SAMPLE).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
         assert!(!needs_onboarding(&path, None));
         let error = load(&path).unwrap_err().to_string();
         assert_eq!(error, format!("cannot read {}", path.display()));

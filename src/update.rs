@@ -149,6 +149,9 @@ fn cached_update(
             }
             true
         }
+        // Even an unreadable version file can be replaced by the owner of
+        // the cache directory after a filesystem refused an earlier chown.
+        Err(Errno::ACCESS) => true,
         Err(Errno::NOENT) => false,
         Err(e) => return Err(e.into()),
     };
@@ -163,8 +166,10 @@ fn cached_update(
         flags | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
         Mode::RUSR | Mode::WUSR,
     )?);
-    if owner::is_root() {
-        owner::inherit_owner(&file, &directory)?;
+    if owner::is_root()
+        && let Err(error) = owner::inherit_owner(&file, &directory)
+    {
+        tracing::warn!("could not preserve ownership of the nbox update cache: {error}");
     }
     file.write_all(current.as_bytes())?;
     // Match update-informer's first-run policy: seed the cache and wait a day.
