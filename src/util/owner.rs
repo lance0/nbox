@@ -82,17 +82,18 @@ pub(crate) fn create_dir_all(dir: &Path) -> io::Result<()> {
 fn mkdir_as_owner(parent_dir: &File, suffix: &Path, uid: u32, gid: u32) -> io::Result<()> {
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
     use std::process::Command;
-    let mkdir = if cfg!(target_os = "android") {
-        "/system/bin/mkdir"
-    } else {
-        "/bin/mkdir"
-    };
-    let mut cmd = Command::new(mkdir);
+    // Search only system-managed directories. NixOS exposes coreutils in
+    // its system profile, and the caller's PATH may contain untrusted tools.
+    let mut cmd = Command::new("mkdir");
     cmd.arg("-p")
         .arg(Path::new(".").join(suffix))
         .uid(uid)
         .gid(gid)
-        .env_clear();
+        .env_clear()
+        .env(
+            "PATH",
+            "/bin:/usr/bin:/run/current-system/sw/bin:/system/bin",
+        );
     let fd = parent_dir.as_raw_fd();
     // SAFETY: the handle lives through output(), and fchdir is async-signal-safe.
     unsafe {
