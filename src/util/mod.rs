@@ -1,3 +1,4 @@
-//! Small, dependency-free helpers shared across layers.
+//! Small helpers shared across layers.
 
 pub mod format;
+pub(crate) mod owner;

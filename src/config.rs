@@ -433,8 +433,16 @@ fn resolve_path(explicit: Option<&Path>) -> Result<PathBuf> {
 /// Forward-compatible: a `config_version` newer than this build is warned about
 /// (some settings may be ignored) but still loads — we never hard-fail on it.
 pub fn load(path: &Path) -> Result<Config> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("no config at {} — run `nbox config init`", path.display()))?;
+    let text = fs::read_to_string(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            anyhow::Error::new(e).context(format!(
+                "no config at {} — run `nbox config init`",
+                path.display()
+            ))
+        } else {
+            crate::util::owner::io_context(path, "read", e)
+        }
+    })?;
     let cfg: Config =
         toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     if let Some(v) = cfg.config_version
@@ -471,13 +479,14 @@ pub fn load(path: &Path) -> Result<Config> {
 ///
 /// A `--profile X` that names an existing profile (or a configured, existing
 /// `active_profile`) means a normal launch — onboarding is skipped. An
-/// unparseable config is *not* treated as first-run (the user has a file to fix;
+/// unreadable or unparseable config is *not* treated as first-run (the user has a file to fix;
 /// `load` surfaces the parse error), so a typo never silently triggers the wizard.
 #[must_use]
 pub fn needs_onboarding(path: &Path, explicit_profile: Option<&str>) -> bool {
     // No file ⇒ brand-new install ⇒ onboard.
-    let Ok(text) = fs::read_to_string(path) else {
-        return true;
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
     };
     // A file that doesn't parse is the user's to fix — `load` reports the error;
     // don't mask it behind the wizard.
@@ -1115,67 +1124,64 @@ pub fn save_active_profile(path: &Path, name: &str) -> Result<()> {
 
 /// Load the editable document at `path`, or start a fresh one if absent.
 pub fn load_doc_or_new(path: &Path) -> Result<DocumentMut> {
-    if path.exists() {
-        let text = fs::read_to_string(path)?;
-        text.parse::<DocumentMut>()
-            .with_context(|| format!("parsing {}", path.display()))
-    } else {
-        Ok(DocumentMut::new())
+    match fs::read_to_string(path) {
+        Ok(text) => text
+            .parse::<DocumentMut>()
+            .with_context(|| format!("parsing {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DocumentMut::new()),
+        Err(e) => Err(crate::util::owner::io_context(path, "read", e)),
     }
 }
 
-/// Restrict an existing config file to owner-only (`0600`) on Unix; a no-op
-/// elsewhere. The config can hold a `token = "..."`, so it must never be group/
-/// world-readable.
-fn restrict_to_owner(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
-}
-
-/// Write `contents` to a config file, keeping it owner-only (`0600` on Unix) for
-/// the *entire* write — the file can hold a `token = "..."`, so it must never be
-/// group/world-readable, even transiently. An existing file is restricted *before*
-/// it's truncated and rewritten; a *new* file is created at `0600` before any bytes
-/// land (so the secret never touches disk under the default umask); and the mode is
-/// reasserted afterward.
-fn write_config_file(path: &Path, contents: &[u8]) -> Result<()> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    // Lock down an existing file (e.g. one left 0644 by an older nbox or hand
-    // creation) before truncate+rewrite, so the secret is never exposed mid-write.
-    if path.exists() {
-        restrict_to_owner(path)?;
-    }
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Creation mode for a *new* file: 0600 applied before the first write.
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    file.write_all(contents)?;
-    // Reassert 0600 (open() leaves an existing file's mode untouched; belt-and-
-    // suspenders against a permissive umask on the create path).
-    restrict_to_owner(path)?;
-    Ok(())
+/// Secure the same file descriptor we write, before truncating or writing any
+/// token. Exclusive creation also keeps concurrent init from overwriting a config.
+fn write_config_file(
+    path: &Path,
+    contents: &[u8],
+    usage: crate::util::owner::FileUse,
+) -> Result<()> {
+    use crate::util::owner;
+    use std::io::{self, Write};
+    let write = || -> io::Result<()> {
+        owner::create_dir_all(owner::parent(path))?;
+        let opened = owner::open(path, usage);
+        #[cfg(unix)]
+        let opened = {
+            use std::os::unix::fs::PermissionsExt;
+            // Preserve the ability to edit one's own read-only config. Only an
+            // ordinary user takes this path; the kernel enforces ownership.
+            if !owner::is_root()
+                && usage == owner::FileUse::Config
+                && opened
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+            {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+                owner::open(path, usage)
+            } else {
+                opened
+            }
+        };
+        let mut file = opened?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.set_len(0)?;
+        file.write_all(contents)
+    };
+    write().map_err(|e| owner::io_context(path, "save", e))
 }
 
 /// Write a document to `path`, creating parent directories as needed. The file is
 /// kept owner-only throughout (see [`write_config_file`]).
 pub fn write_doc(path: &Path, doc: &DocumentMut) -> Result<()> {
-    write_config_file(path, doc.to_string().as_bytes())
+    write_config_file(
+        path,
+        doc.to_string().as_bytes(),
+        crate::util::owner::FileUse::Config,
+    )
 }
 
 /// Handle the `nbox config` subcommands.
@@ -1192,13 +1198,19 @@ pub fn run_config(
             run_config_token(command, &path, profile, format, json_opts)
         }
         ConfigCommand::Init => {
-            if path.exists() {
-                eprintln!("config already exists at {}", path.display());
-            } else {
-                // The token now lives in this file by default, so it's created
-                // owner-only up front — before a user uncomments/adds `token = …`.
-                write_config_file(&path, INIT_TEMPLATE.as_bytes())?;
-                eprintln!("created config at {}", path.display());
+            match write_config_file(
+                &path,
+                INIT_TEMPLATE.as_bytes(),
+                crate::util::owner::FileUse::NewConfig,
+            ) {
+                Ok(()) => eprintln!("created config at {}", path.display()),
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
+                {
+                    eprintln!("config already exists at {}", path.display());
+                }
+                Err(e) => return Err(e),
             }
             Ok(())
         }
@@ -2099,6 +2111,23 @@ search = "graphql"
         )
         .unwrap();
         assert!(needs_onboarding_for(&dangling, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_config_skips_onboarding_and_reports_path() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::util::owner::is_root() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        fs::write(&path, SAMPLE).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        assert!(!needs_onboarding(&path, None));
+        let error = load(&path).unwrap_err().to_string();
+        assert_eq!(error, format!("cannot read {}", path.display()));
+        assert!(load_doc_or_new(&path).is_err());
     }
 
     #[test]

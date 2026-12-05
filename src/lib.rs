@@ -105,8 +105,7 @@ pub fn resolve_logging(
 /// - **File set**: the file *and* stderr (mirrors xfr's normal-mode behavior),
 ///   so `--log-file` captures a record without hiding warnings from an
 ///   interactive run. The file is written via [`tracing_appender::non_blocking`]
-///   on a non-rolling appender (`rolling::never`) so the path is honored exactly
-///   as given.
+///   on an append-only file. If it cannot be opened, a warning goes to stderr.
 ///
 /// **The returned [`WorkerGuard`] must be held for the program's lifetime**:
 /// the non-blocking writer flushes on the worker thread, and dropping the guard
@@ -122,30 +121,23 @@ pub fn init_logging(choice: &LoggingChoice) -> Option<tracing_appender::non_bloc
 
     let filter = EnvFilter::new(&choice.level);
 
-    let Some(path) = &choice.log_file else {
-        // No file: stderr only, as before.
+    let file = choice
+        .log_file
+        .as_deref()
+        .and_then(|path| match open_log_file(path) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                eprintln!("warning: logging to stderr only: {e:#}");
+                None
+            }
+        });
+    let Some(appender) = file else {
         let _ = fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
             .try_init();
         return None;
     };
-
-    // Ensure the parent directory exists, then split the path into (dir, file)
-    // for the appender. `rolling::never` writes to exactly `dir/file` — no date
-    // suffix — so the resolved path the user gave is honored verbatim.
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    let file_name = path
-        .file_name()
-        .map_or_else(|| std::ffi::OsString::from("nbox.log"), ToOwned::to_owned);
-
-    let appender = tracing_appender::rolling::never(dir, file_name);
     let (non_blocking, guard) = tracing_appender::non_blocking(appender);
 
     let file_layer = fmt::layer()
@@ -160,6 +152,13 @@ pub fn init_logging(choice: &LoggingChoice) -> Option<tracing_appender::non_bloc
         .try_init();
 
     Some(guard)
+}
+
+fn open_log_file(path: &std::path::Path) -> Result<std::fs::File> {
+    use util::owner;
+    let dir = owner::parent(path);
+    owner::create_dir_all(dir).map_err(|e| owner::io_context(dir, "create", e))?;
+    owner::open(path, owner::FileUse::Log).map_err(|e| owner::io_context(path, "open", e))
 }
 
 /// Context derived from the global CLI flags, used to connect to NetBox.
@@ -1091,9 +1090,15 @@ async fn run_tui(ctx: &Ctx) -> Result<()> {
             return Err(no_tui_onboarding_refusal());
         }
         let mut terminal = ratatui::init();
-        let result = run_tui_onboarding(ctx, &path, &mut terminal).await;
-        ratatui::restore();
-        return result;
+        return match run_tui_onboarding(ctx, &path, &mut terminal).await {
+            Ok(Some((app, refresh_secs))) => {
+                tui::app::run_and_restore(terminal, app, refresh_secs).await
+            }
+            outcome => {
+                ratatui::restore();
+                outcome.map(|_| ())
+            }
+        };
     }
 
     // Normal launch: build the app, then run it on its own terminal.
@@ -1103,14 +1108,13 @@ async fn run_tui(ctx: &Ctx) -> Result<()> {
 }
 
 /// The first-run flow on an already-initialized terminal: run the onboarding
-/// wizard, and on a successful save reload the config + connect + run the normal
-/// app loop on the same terminal. A clean quit (Esc/Ctrl+C) writes nothing and
-/// returns without launching the app.
+/// wizard and build the app after a successful save. The caller retains the
+/// terminal on a clean quit, a failure, or a transition to the app loop.
 async fn run_tui_onboarding(
     ctx: &Ctx,
     path: &std::path::Path,
     terminal: &mut ratatui::DefaultTerminal,
-) -> Result<()> {
+) -> Result<Option<(tui::state::App, Option<u64>)>> {
     // The wizard renders with the configured (or default) theme, honoring NO_COLOR.
     let theme_name = config::load(path)
         .ok()
@@ -1123,7 +1127,7 @@ async fn run_tui_onboarding(
 
     let Some(outcome) = tui::onboarding::run(terminal, path, &theme).await? else {
         // Clean quit — nothing was written.
-        return Ok(());
+        return Ok(None);
     };
 
     // The wizard wrote + activated the profile. Connect as if `--profile name` was
@@ -1145,7 +1149,7 @@ async fn run_tui_onboarding(
             tui::theme::Severity::Warning,
         );
     }
-    tui::app::run_on(terminal, &mut app, cfg.ui.refresh_secs).await
+    Ok(Some((app, cfg.ui.refresh_secs)))
 }
 
 /// Decide a freshly-launched TUI's version string + startup status from the

@@ -83,6 +83,9 @@ jobs:
       - name: Test (all features)
         run: cargo test --all-features --locked --verbose
 
+      - name: Test sudo file ownership
+        run: cargo --config 'target."cfg(unix)".runner = ["sudo", "-n"]' test --all-features --locked --lib --test ownership as_root_ -- --ignored
+
   test-no-default-features:
     name: test-no-default-features
     runs-on: ubuntu-latest
