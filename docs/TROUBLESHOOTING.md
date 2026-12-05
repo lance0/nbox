@@ -10,6 +10,8 @@ there with a clearer message.
 | Symptom | Fix |
 |---------|-----|
 | `no config at … — run nbox config init` | First run: launch `nbox` for the guided wizard, or `nbox profile add …`. |
+| `cannot read …/config.toml (owned by root)` | Check the indicated file and its parent directory. For files an older sudo run created in your personal config directory, use `sudo chown "$(id -u):$(id -g)"` with the specific affected paths. If you use a symlink, check its target. |
+| `warning: logging to stderr only` | Check the log path in the warning and whether your account can append to the file and create entries in its parent directory. |
 | `error: authentication failed` (exit 3) | The token is missing/invalid. Check `nbox config token status` for the resolved source; paste a token in the TUI, export `NBOX_TOKEN`, or point `token_env` at a set variable. |
 | `403` / permission denied (exit 3) | The token is valid but lacks object permissions, or your NetBox needs `LOGIN_REQUIRED`-aware tokens. Use a token with read access. |
 | TLS / certificate error | NetBox behind an internal CA? Point `ca_bundle` at that CA's PEM; it adds trust anchors and keeps verification on. Only for a lab you control, `verify_tls = false` disables checking entirely. See [TLS](#tls). |

@@ -80,7 +80,7 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # File logging: the non-blocking writer behind `--log-file` / config `log_file`
-# (a `rolling::never` appender + `WorkerGuard`). See `init_logging` in src/lib.rs.
+# (an append-only file and a `WorkerGuard`). See `init_logging` in src/lib.rs.
 tracing-appender = "0.2"
 
 # Terminal helpers
@@ -91,7 +91,7 @@ open = "5"
 # IP/network handling
 ipnet = "2"
 
-# Update notifications, later
+# Update notifications
 update-informer = { version = "1", default-features = false, features = ["github", "ureq", "rustls-tls"], optional = true }
 
 # MCP server (`nbox serve`) — read-only tools over stdio
@@ -124,6 +124,8 @@ sha2 = "0.11"
 # Windows release build once already.)
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
+semver = { version = "1", optional = true }
 
 [features]
 # The default set is the canonical shipped binary — every cross-platform user
@@ -132,7 +134,7 @@ libc = "0.2"
 # `config.toml` (user-only `0600`) or an env var — there is no OS-keyring storage.
 default = ["clipboard", "http", "updates"]
 clipboard = ["dep:arboard"]
-updates = ["dep:update-informer"]
+updates = ["dep:update-informer", "dep:semver"]
 # Loopback HTTP transport for `nbox serve --http` (rung 2 of the MCP transport
 # ladder, DESIGN §24). In `default` — HTTP/MCP is the agent-first headline
 # feature, so it ships out of the box; drop it with `--no-default-features` for
