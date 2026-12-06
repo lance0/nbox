@@ -122,11 +122,15 @@ fn cached_update(
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?);
-    // CLI and TUI can start a check at the same time. Only one may refresh.
-    match fs::flock(&directory, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {}
-        Err(Errno::WOULDBLOCK) => return Ok(None),
-        Err(e) => return Err(e.into()),
+    // CLI and TUI can start a check at the same time. Wait for an in-flight
+    // refresh so the second worker reads the freshly populated cache instead of
+    // returning `None` and hiding the TUI banner.
+    loop {
+        match fs::flock(&directory, FlockOperation::LockExclusive) {
+            Ok(()) => break,
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
     let stale = match fs::openat(&directory, NAME, flags | OFlags::RDONLY, Mode::empty()) {
@@ -136,11 +140,13 @@ fn cached_update(
             if !meta.is_file() {
                 return Ok(None);
             }
-            if meta.modified()?.elapsed().unwrap_or_default() < Duration::from_secs(86_400) {
-                let mut value = String::new();
-                file.take(256).read_to_string(&mut value)?;
-                if let Ok(available) = semver::Version::parse(value.trim())
-                    && meta.len() <= 256
+            if meta.len() <= 256
+                && meta.modified()?.elapsed().unwrap_or_default() < Duration::from_secs(86_400)
+            {
+                let mut buf = Vec::new();
+                file.take(256).read_to_end(&mut buf)?;
+                if let Ok(value) = std::str::from_utf8(&buf)
+                    && let Ok(available) = semver::Version::parse(value.trim())
                 {
                     let installed =
                         semver::Version::parse(current).expect("Cargo package version is semver");
@@ -258,6 +264,65 @@ mod tests {
             Some("v42.0.0")
         );
         assert_eq!(fs::read_dir(&legacy).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_cache_waits_for_inflight_refresh() {
+        use std::{
+            fs,
+            sync::{Arc, Barrier},
+            thread,
+            time::SystemTime,
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let dir = cache.path().join("nbox");
+        let cached = dir.join("latest-version");
+        assert_eq!(
+            cached_update(&dir, || panic!("first run seeds")).unwrap(),
+            None
+        );
+        let old = SystemTime::now() - Duration::from_secs(90_000);
+        fs::File::open(&cached).unwrap().set_modified(old).unwrap();
+
+        let entered_fetch = Arc::new(Barrier::new(2));
+        let entered_clone = Arc::clone(&entered_fetch);
+        let dir_first = dir.clone();
+        let first = thread::spawn(move || {
+            cached_update(&dir_first, || {
+                entered_clone.wait();
+                // Hold the lock briefly so the second worker contends on `flock`.
+                thread::sleep(Duration::from_millis(50));
+                Some("v42.0.0".into())
+            })
+            .unwrap()
+        });
+
+        entered_fetch.wait();
+        let second = cached_update(&dir, || {
+            panic!("contending worker must read refreshed cache")
+        })
+        .unwrap();
+        assert_eq!(first.join().unwrap().as_deref(), Some("v42.0.0"));
+        assert_eq!(second.as_deref(), Some("v42.0.0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_cache_recovers_from_invalid_utf8() {
+        use std::fs;
+        let cache = tempfile::tempdir().unwrap();
+        let dir = cache.path().join("nbox");
+        fs::create_dir(&dir).unwrap();
+        let cached = dir.join("latest-version");
+        fs::write(&cached, [0xff_u8, 0xfe]).unwrap();
+        assert_eq!(
+            cached_update(&dir, || Some("v42.0.0".into()))
+                .unwrap()
+                .as_deref(),
+            Some("v42.0.0")
+        );
+        assert_eq!(fs::read_to_string(&cached).unwrap(), "42.0.0");
     }
 
     #[cfg(unix)]

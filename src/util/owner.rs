@@ -80,36 +80,157 @@ pub(crate) fn create_dir_all(dir: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 fn mkdir_as_owner(parent_dir: &File, suffix: &Path, uid: u32, gid: u32) -> io::Result<()> {
-    use std::os::{fd::AsRawFd, unix::process::CommandExt};
-    use std::process::Command;
-    // Search only system-managed directories. NixOS exposes coreutils in
-    // its system profile, and the caller's PATH may contain untrusted tools.
-    let mut cmd = Command::new("mkdir");
-    cmd.arg("-p")
-        .arg(Path::new(".").join(suffix))
-        .uid(uid)
-        .gid(gid)
-        .env_clear()
-        .env(
-            "PATH",
-            "/bin:/usr/bin:/run/current-system/sw/bin:/system/bin",
-        );
-    let fd = parent_dir.as_raw_fd();
-    // SAFETY: the handle lives through output(), and fchdir is async-signal-safe.
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::fchdir(fd) == -1 {
-                return Err(io::Error::last_os_error());
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+    use rustix::io::Errno;
+    use std::ffi::CString;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    let mut components = Vec::new();
+    for component in suffix.components() {
+        match component {
+            Component::Normal(part) => {
+                components.push(
+                    CString::new(part.as_bytes())
+                        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
+                );
             }
-            Ok(())
-        });
+            Component::ParentDir => components.push(CString::from(c"..")),
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+        }
     }
-    let output = cmd.output()?;
-    if output.status.success() {
+    if components.is_empty() {
+        return Ok(());
+    }
+
+    let mut fds = [-1; 2];
+    // SAFETY: `fds` is a valid 2-element array for `pipe(2)`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `pipe(2)` succeeded and returned two newly opened descriptors.
+    let (mut read_end, write_end) =
+        unsafe { (File::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    for fd in [read_end.as_raw_fd(), write_end.as_raw_fd()] {
+        // SAFETY: `fd` is a valid descriptor owned by this function.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    let parent_fd = parent_dir.as_raw_fd();
+    let read_fd = read_end.as_raw_fd();
+    let write_fd = write_end.as_raw_fd();
+
+    // Create directories in a forked child that drops credentials and runs only
+    // async-signal-safe syscalls. This avoids both post-mkdir chown races and
+    // any external `mkdir` executable dependency (e.g. NixOS, Guix, or scratch
+    // containers).
+    // SAFETY: The child invokes only async-signal-safe syscalls and exits via `_exit`.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        // SAFETY: In the forked child, only async-signal-safe syscalls and
+        // reads of pre-allocated `components` occur before `_exit`.
+        unsafe {
+            let _ = libc::close(read_fd);
+            let fail = |errno: i32| -> ! {
+                let bytes = errno.to_ne_bytes();
+                let _ = libc::write(write_fd, bytes.as_ptr().cast(), bytes.len());
+                let _ = libc::close(write_fd);
+                libc::_exit(1);
+            };
+            // Drop supplementary groups when permitted; unprivileged user
+            // namespaces may deny `setgroups` with EPERM.
+            if libc::setgroups(0, std::ptr::null()) != 0 {
+                let err = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                if err != libc::EPERM {
+                    fail(err);
+                }
+            }
+            if libc::setgid(gid) != 0 {
+                fail(
+                    io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO),
+                );
+            }
+            if libc::setuid(uid) != 0 {
+                fail(
+                    io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO),
+                );
+            }
+            let mut cur_fd = parent_fd;
+            let mut owns_cur = false;
+            for name in &components {
+                let dir = BorrowedFd::borrow_raw(cur_fd);
+                if name.as_bytes() != b".."
+                    && let Err(err) = mkdirat(dir, name.as_c_str(), Mode::from_bits_truncate(0o777))
+                    && err != Errno::EXIST
+                {
+                    fail(err.raw_os_error());
+                }
+                let next_fd = match openat(
+                    dir,
+                    name.as_c_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd.into_raw_fd(),
+                    Err(err) => fail(err.raw_os_error()),
+                };
+                if owns_cur {
+                    let _ = libc::close(cur_fd);
+                }
+                cur_fd = next_fd;
+                owns_cur = true;
+            }
+            if owns_cur {
+                let _ = libc::close(cur_fd);
+            }
+            let _ = libc::close(write_fd);
+            libc::_exit(0);
+        }
+    }
+
+    drop(write_end);
+    let mut err_bytes = Vec::new();
+    let read_res = read_end.read_to_end(&mut err_bytes);
+    drop(read_end);
+
+    let mut status = 0;
+    loop {
+        // SAFETY: `pid` is our direct child and `status` is a valid out-pointer.
+        let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        if waited >= 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+
+    read_res?;
+    if let Ok(raw) = <[u8; 4]>::try_from(err_bytes.as_slice()) {
+        return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(raw)));
+    }
+    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
         Ok(())
     } else {
         Err(io::Error::other(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            "directory creation helper exited unexpectedly",
         ))
     }
 }
@@ -221,4 +342,56 @@ pub(crate) fn inherit_owner(new: &File, directory: &File) -> io::Result<()> {
         fchown(new, Some(wanted.uid()), Some(wanted.gid()))?;
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{OpenOptionsExt, symlink};
+
+    fn open_dir(path: &Path) -> File {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn mkdir_as_owner_creates_nested_and_dash_dirs_without_external_binary() {
+        // SAFETY: geteuid/getegid have no preconditions.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = open_dir(tmp.path());
+
+        mkdir_as_owner(&parent, Path::new("a/b/-dash/c"), uid, gid).unwrap();
+        assert!(tmp.path().join("a/b/-dash/c").is_dir());
+
+        // Idempotent when directories already exist.
+        mkdir_as_owner(&parent, Path::new("a/b/-dash/c"), uid, gid).unwrap();
+    }
+
+    #[test]
+    fn mkdir_as_owner_rejects_file_and_symlink_obstacles() {
+        // SAFETY: geteuid/getegid have no preconditions.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = open_dir(tmp.path());
+
+        fs::write(tmp.path().join("blocker"), b"").unwrap();
+        let err = mkdir_as_owner(&parent, Path::new("blocker/sub"), uid, gid).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+
+        let real_dir = tmp.path().join("real");
+        fs::create_dir(&real_dir).unwrap();
+        symlink(&real_dir, tmp.path().join("link")).unwrap();
+        let err = mkdir_as_owner(&parent, Path::new("link/sub"), uid, gid).unwrap_err();
+        // POSIX allows either ENOTDIR (Linux) or ELOOP (macOS/BSD) for
+        // `O_DIRECTORY | O_NOFOLLOW` on a symlink.
+        assert!(matches!(
+            err.raw_os_error(),
+            Some(libc::ENOTDIR | libc::ELOOP)
+        ));
+        assert!(!real_dir.join("sub").exists());
+    }
 }
