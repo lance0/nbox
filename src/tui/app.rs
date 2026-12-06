@@ -18,17 +18,26 @@ use crate::tui::ui;
 
 /// Set up the terminal, run the loop, and restore on exit (panic-safe via
 /// `ratatui::init`'s panic hook).
-pub async fn run(mut app: App, refresh_secs: Option<u64>) -> Result<()> {
-    let mut terminal = ratatui::init();
-    let result = run_on(&mut terminal, &mut app, refresh_secs).await;
+pub async fn run(app: App, refresh_secs: Option<u64>) -> Result<()> {
+    run_and_restore(ratatui::init(), app, refresh_secs).await
+}
+
+/// Both a normal launch and a completed onboarding wizard finish here.
+pub(crate) async fn run_and_restore(
+    mut terminal: DefaultTerminal,
+    mut app: App,
+    refresh_secs: Option<u64>,
+) -> Result<()> {
+    let result = event_loop(&mut terminal, &mut app, refresh_secs).await;
     ratatui::restore();
+    if let Err(e) = save_ui_changes(&app) {
+        eprintln!("warning: UI settings not saved: {e:#}");
+    }
     result
 }
 
 /// Run the event loop on an already-initialized `terminal`, persisting the theme
-/// on exit. Split from [`run`] so the first-run onboarding wizard can share one
-/// terminal with the app loop (no flicker from a re-init between them): the caller
-/// owns `ratatui::init`/`restore`, runs the wizard, then hands the terminal here.
+/// on exit. The embedding caller owns terminal setup and restoration.
 pub async fn run_on(
     terminal: &mut DefaultTerminal,
     app: &mut App,
@@ -36,8 +45,15 @@ pub async fn run_on(
 ) -> Result<()> {
     let result = event_loop(terminal, app, refresh_secs).await;
 
+    if let Err(e) = save_ui_changes(app) {
+        tracing::warn!("failed to persist ui fields: {e:#}");
+    }
+    result
+}
+
+fn save_ui_changes(app: &App) -> Result<()> {
     // Persist only the `[ui]` fields that changed this session, in ONE
-    // format-preserving write so a failure can't leave the file half-updated.
+    // format-preserving edit.
     let mut fields = Vec::new();
     // Theme, if it changed.
     if app.theme.name() != app.initial_theme {
@@ -51,12 +67,10 @@ pub async fn run_on(
     }
     if !fields.is_empty()
         && let Some(path) = &app.config_path
-        && let Err(e) = crate::config::save_ui_fields(path, &fields)
     {
-        tracing::warn!("failed to persist ui fields: {e:#}");
+        crate::config::save_ui_fields(path, &fields)?;
     }
-
-    result
+    Ok(())
 }
 
 async fn event_loop(

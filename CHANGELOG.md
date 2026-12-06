@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- When `sudo nbox` uses your home directory, newly created config files, log files and their directories inherit ownership from the containing directory. Config files remain private (`0600`).
+- An unreadable config now reports a read error with its path and, where available, its owner. A log file that cannot be opened falls back to stderr. The TUI reports unsaved UI settings after restoring the terminal.
+- Unix update checks now use a version file in the platform cache directory under `nbox/latest-version`. This lets checks refresh even if an older sudo run left the shared update-informer directory owned by root.
+
 ## [0.15.1] - 2026-10-21
 
 ### Fixed
